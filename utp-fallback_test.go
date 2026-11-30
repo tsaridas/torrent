@@ -3,6 +3,7 @@ package torrent
 import (
 	"fmt"
 	"net"
+	"net/netip"
 	"os"
 	"testing"
 	"time"
@@ -276,6 +277,58 @@ func TestUTPFallbackFailedDialRecording(t *testing.T) {
 	record(on, 10)
 	qt.Check(t, qt.Equals(count(on), 0))
 	qt.Check(t, qt.Equals(on.Stats().FailedDials, 0))
+	// The monotonic total keeps counting past the cap and the switch.
+	qt.Check(t, qt.Equals(on.Stats().FailedDialsTotal, maxFailedDials+60))
+	qt.Check(t, qt.Equals(off.Stats().FailedDialsTotal, 10))
+}
+
+// TestUTPFallbackRedialSkipsStaleAndTrims checks that a switch re-queues only
+// dials that failed inside the requeue window (a stale entry is not let back in
+// by undialableWithoutHolepunch) and keeps the reserve under the high-water mark.
+func TestUTPFallbackRedialSkipsStaleAndTrims(t *testing.T) {
+	cfg := TestingConfig(t)
+	cfg.DisableUTP = true
+	cfg.UTPFallback = true
+	cfg.TorrentPeersHighWater = 5
+	cl, err := NewClient(cfg)
+	qt.Assert(t, qt.IsNil(err))
+	defer cl.Close()
+	tt, err := cl.AddTorrent(testutil.GreetingMetaInfo())
+	qt.Assert(t, qt.IsNil(err))
+
+	cl.lock()
+	stale := PeerInfo{Addr: ipPortAddr{net.IPv4(10, 1, 0, 1), 6881}}
+	tt.recordFailedDialLocked(stale)
+	fd := tt.failedDials[stale.Addr.String()]
+	fd.failedAt = time.Now().Add(-2 * failedDialRequeueWindow)
+	tt.failedDials[stale.Addr.String()] = fd
+	if hp, err := addrPortFromPeerRemoteAddr(stale.Addr); err == nil {
+		cl.undialableWithoutHolepunch = map[netip.AddrPort]struct{}{hp: {}}
+	}
+	for i := range 20 {
+		tt.recordFailedDialLocked(PeerInfo{Addr: ipPortAddr{net.IPv4(10, 2, 0, byte(i)), 6881}})
+	}
+	n := tt.redialFailedCandidatesLocked()
+	pending := tt.peers.Len()
+	cl.unlock()
+
+	qt.Check(t, qt.Equals(n, 20))
+	qt.Check(t, qt.IsTrue(pending <= cfg.TorrentPeersHighWater))
+}
+
+// TestFirstLearnedOnlyWithListener checks that firstLearned is not filled when
+// no PeerLearned callback is registered.
+func TestFirstLearnedOnlyWithListener(t *testing.T) {
+	cl, err := NewClient(TestingConfig(t))
+	qt.Assert(t, qt.IsNil(err))
+	defer cl.Close()
+	tt, err := cl.AddTorrent(testutil.GreetingMetaInfo())
+	qt.Assert(t, qt.IsNil(err))
+	tt.AddPeers([]PeerInfo{{Addr: ipPortAddr{net.IPv4(10, 3, 0, 1), 6881}}})
+	cl.lock()
+	n := len(tt.firstLearned)
+	cl.unlock()
+	qt.Check(t, qt.Equals(n, 0))
 }
 
 func TestUTPFallbackRequeuesInFlightTCPDialWhenSwitched(t *testing.T) {

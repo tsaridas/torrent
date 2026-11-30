@@ -14,5 +14,10 @@ type TorrentStats struct {
 	ConnectedSeeders int
 	HalfOpenPeers    int
 	FailedDials      int
+	// FailedDialsTotal counts every failed outgoing dial recorded for the
+	// torrent (monotonic, never reset). FailedDials above is the size of the
+	// per-address requeue table: capped, de-duplicated and cleared on a uTP
+	// fallback switch, so a delta over a window must use this field.
+	FailedDialsTotal int
 	PiecesComplete   int
 }

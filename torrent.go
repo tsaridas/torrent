@@ -154,6 +154,9 @@ type Torrent struct {
 	utpFallback bool
 	// Failed dials recorded on this torrent, to allow re-queuing when uTP fallback is enabled.
 	failedDials map[string]failedDialCandidate
+	// failedDialsTotal counts recordFailedDialLocked calls; see
+	// TorrentStats.FailedDialsTotal.
+	failedDialsTotal int
 	// Addresses already re-queued because their TCP-only dial failed after SetUTPFallback(true).
 	requeuedOnUTPFallback map[string]struct{}
 	// Per-peer uTP retry state when ClientConfig.UTPPerPeer is enabled
@@ -384,6 +387,9 @@ type peerLearnedRecord struct {
 	source PeerSource
 }
 
+// maxFirstLearned caps Torrent.firstLearned.
+const maxFirstLearned = 4096
+
 func (t *Torrent) addPeer(p PeerInfo) (added bool) {
 	cl := t.cl
 	torrent.Add(fmt.Sprintf("peers added by source %q", p.Source), 1)
@@ -397,7 +403,10 @@ func (t *Torrent) addPeer(p PeerInfo) (added bool) {
 			return false
 		}
 	}
-	if p.Addr != nil {
+	// firstLearned only feeds PeerLearned consumers (peer diagnostics) and the
+	// PeerConn's FirstLearnedAt, so keep it only while someone listens, and
+	// bounded: a long-lived torrent in a churny swarm learns addresses forever.
+	if p.Addr != nil && len(cl.config.Callbacks.PeerLearned) > 0 && len(t.firstLearned) < maxFirstLearned {
 		addrStr := p.Addr.String()
 		if _, seen := t.firstLearned[addrStr]; !seen {
 			if t.firstLearned == nil {
@@ -2344,6 +2353,7 @@ func (t *Torrent) statsLocked() (ret TorrentStats) {
 	ret.ActivePeers = len(t.conns)
 	ret.HalfOpenPeers = len(t.halfOpen)
 	ret.FailedDials = len(t.failedDials)
+	ret.FailedDialsTotal = t.failedDialsTotal
 	ret.PendingPeers = t.peers.Len()
 	ret.TotalPeers = t.numTotalPeers()
 	ret.ConnectedSeeders = 0
@@ -3002,6 +3012,7 @@ const failedDialRequeueWindow = 10 * time.Minute
 // has not switched yet. Bounded by maxFailedDials, dropping entries older than
 // the requeue window first and then the oldest.
 func (t *Torrent) recordFailedDialLocked(p PeerInfo) {
+	t.failedDialsTotal++
 	if !t.cl.config.UTPFallback || !t.cl.config.DisableUTP || t.utpFallback {
 		return
 	}
@@ -3038,27 +3049,31 @@ func (t *Torrent) redialFailedCandidatesLocked() int {
 	if len(t.failedDials) == 0 {
 		return 0
 	}
+	// Only dials that failed inside the window. An older entry is not kept
+	// alive by undialableWithoutHolepunch: that set is client-wide, never
+	// pruned, and every failed connect joins it, so it would let hours-old
+	// dead addresses back in.
 	cutoff := time.Now().Add(-failedDialRequeueWindow)
-	var toRequeue []PeerInfo
+	requeued := 0
 	for _, fd := range t.failedDials {
-		requeue := false
-		if !fd.failedAt.Before(cutoff) {
-			requeue = true
-		} else if holepunchAddr, err := addrPortFromPeerRemoteAddr(fd.peer.Addr); err == nil {
-			if g.MapContains(t.cl.undialableWithoutHolepunch, holepunchAddr) {
-				requeue = true
-			}
+		if fd.failedAt.Before(cutoff) {
+			continue
 		}
-		if requeue {
-			toRequeue = append(toRequeue, fd.peer)
+		if ipAddr, ok := tryIpPortFromNetAddr(fd.peer.Addr); ok && t.cl.badPeerIPPort(ipAddr.IP, ipAddr.Port) {
+			continue
 		}
+		t.peers.Add(fd.peer)
+		requeued++
 	}
-	for _, p := range toRequeue {
-		t.peers.Add(p)
+	// The same reserve bound addPeer keeps.
+	for t.peers.Len() > t.cl.config.TorrentPeersHighWater {
+		if _, ok := t.peers.DeleteMin(); ok {
+			torrent.Add("excess reserve peers discarded", 1)
+		}
 	}
 	// Clear the table so fallback stops recording and TCP redial tracks fresh failures.
 	t.failedDials = nil
-	return len(toRequeue)
+	return requeued
 }
 
 // RedialFailedPeers re-queues recent failedDials entries over the normal dialers
