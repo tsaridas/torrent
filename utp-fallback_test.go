@@ -578,3 +578,57 @@ func TestUTPPerPeerRetriesOnceAfterTCPFailure(t *testing.T) {
 	qt.Check(t, qt.Equals(ttUTP.perPeerUTP[ipPortAddr{net.IPv4(127, 0, 0, 1), closedPort}.String()], uint8(perPeerUTPTried)))
 	cl.unlock()
 }
+
+// TestUTPFallbackTriesHeldUTPAfterTCPHandshakeFails tests that, with the fallback on, a peer whose
+// TCP port accepts but does not complete a BitTorrent handshake is still reached over uTP, with
+// the same header-obfuscation negotiation as a first dial: the seeder only speaks plaintext, so
+// the leecher's preferred obfuscated handshake must fall back.
+func TestUTPFallbackTriesHeldUTPAfterTCPHandshakeFails(t *testing.T) {
+	seeder := utpDialDelaySeeder(t, func(cfg *ClientConfig) {
+		cfg.DisableTCP = true
+		cfg.DisableUTP = false
+		cfg.HeaderObfuscationPolicy = HeaderObfuscationPolicy{Preferred: false, RequirePreferred: true}
+	})
+	// Something else answers TCP on the seeder's port and hangs up.
+	ln, err := net.Listen("tcp4", fmt.Sprintf("127.0.0.1:%d", seeder.LocalPort()))
+	qt.Assert(t, qt.IsNil(err))
+	defer ln.Close()
+	go func() {
+		for {
+			c, err := ln.Accept()
+			if err != nil {
+				return
+			}
+			c.Close()
+		}
+	}()
+
+	cfg := TestingConfig(t)
+	cfg.DisableUTP = true
+	cfg.UTPFallback = true
+	cfg.UTPDialDelay = time.Hour // uTP starts only once TCP has been ruled out
+	cfg.HeaderObfuscationPolicy = HeaderObfuscationPolicy{Preferred: true, RequirePreferred: false}
+	handshook := make(chan string, 1)
+	cfg.Callbacks.CompletedHandshake = func(pc *PeerConn, _ InfoHash) {
+		select {
+		case handshook <- pc.Network:
+		default:
+		}
+	}
+	cl, err := NewClient(cfg)
+	qt.Assert(t, qt.IsNil(err))
+	defer cl.Close()
+
+	tt, err := cl.AddTorrent(testutil.GreetingMetaInfo())
+	qt.Assert(t, qt.IsNil(err))
+	tt.DownloadAll()
+	tt.SetUTPFallback(true)
+	tt.AddPeers([]PeerInfo{{Addr: ipPortAddr{net.IPv4(127, 0, 0, 1), seeder.LocalPort()}}})
+
+	select {
+	case netw := <-handshook:
+		qt.Check(t, qt.IsTrue(parseNetworkString(netw).Udp))
+	case <-time.After(15 * time.Second):
+		t.Fatal("timed out: the held uTP dial was not tried after the TCP handshake failed")
+	}
+}

@@ -812,7 +812,6 @@ func (cl *Client) dialAndCompleteHandshake(opts outgoingConnOpts) (c *PeerConn, 
 	}
 	holepunchAddr, holepunchAddrErr := addrPortFromPeerRemoteAddr(addr)
 	headerObfuscationPolicy := opts.HeaderObfuscationPolicy
-	obfuscatedHeaderFirst := headerObfuscationPolicy.Preferred
 	firstDialResult := dialPool.getFirst()
 	if firstDialResult.Conn == nil {
 		// No dialers worked. Try to initiate a holepunching rendezvous.
@@ -861,12 +860,13 @@ func (cl *Client) dialAndCompleteHandshake(opts outgoingConnOpts) (c *PeerConn, 
 		if res.Conn == nil {
 			return
 		}
-		c2, err2 := doProtocolHandshakeOnDialResult(opts.t, obfuscatedHeaderFirst, addr, res)
+		// Same negotiation as the first dial: preferred header obfuscation, then the other
+		// one unless the preferred one is required.
+		c2, err2 := cl.handshakeWithObfuscationFallback(opts.t, addr, &dialPool, res, headerObfuscationPolicy, dialTimeout)
 		if err2 == nil {
 			torrent.Add("initiated conn over held utp after handshake failure", 1)
 			return c2, usedUTP, nil
 		}
-		res.Conn.Close()
 	}
 	return
 }
