@@ -13,6 +13,9 @@ type dialPool struct {
 	// started dial has failed, and are dropped once a started dial connects.
 	held      []heldDial
 	holdTimer *time.Timer
+	// Held dials getFirst dropped unstarted because a started dial connected. releaseSkipped
+	// starts them if that connection then fails its handshake.
+	skipped []Dialer
 }
 
 type heldDial struct {
@@ -42,9 +45,23 @@ func (me *dialPool) getFirst() (res DialResult) {
 			me.releaseHeld()
 		}
 	}
-	// A started dial connected: the held ones are not needed.
+	// A started dial connected: the held ones are not needed unless its handshake fails.
+	for _, h := range me.held {
+		me.skipped = append(me.skipped, h.dialer)
+	}
 	me.dropHeld()
 	return
+}
+
+// releaseSkipped starts the held dials a successful getFirst dropped, with ctx, and returns how
+// many it started. Each is started at most once.
+func (me *dialPool) releaseSkipped(ctx context.Context) int {
+	skipped := me.skipped
+	me.skipped = nil
+	for _, d := range skipped {
+		me.add(ctx, d)
+	}
+	return len(skipped)
 }
 
 func (me *dialPool) add(ctx context.Context, dialer Dialer) {

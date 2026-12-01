@@ -843,8 +843,48 @@ func (cl *Client) dialAndCompleteHandshake(opts outgoingConnOpts) (c *PeerConn, 
 		g.MapInsert(cl.dialedSuccessfullyAfterHolepunchConnect, holepunchAddr, struct{}{})
 		cl.unlock()
 	}
+	c, err = cl.handshakeWithObfuscationFallback(opts.t, addr, &dialPool, firstDialResult, headerObfuscationPolicy, dialTimeout)
+	if err == nil {
+		return
+	}
+	// A started dial connected but no handshake on it succeeded. A uTP dial held back behind it
+	// was dropped unstarted, and with the uTP fallback on the peer is not re-queued, so this is
+	// its only chance over uTP: a TCP port that answers without speaking BitTorrent to us must
+	// not hide a peer that is reachable over uTP.
+	{
+		ctx, cancel := context.WithTimeout(context.Background(), dialTimeout)
+		defer cancel()
+		if dialPool.releaseSkipped(ctx) == 0 {
+			return
+		}
+		res := dialPool.getFirst()
+		if res.Conn == nil {
+			return
+		}
+		c2, err2 := doProtocolHandshakeOnDialResult(opts.t, obfuscatedHeaderFirst, addr, res)
+		if err2 == nil {
+			torrent.Add("initiated conn over held utp after handshake failure", 1)
+			return c2, usedUTP, nil
+		}
+		res.Conn.Close()
+	}
+	return
+}
+
+// handshakeWithObfuscationFallback runs the protocol handshake on first with the preferred header
+// obfuscation and, unless that is required, once more on a fresh dial of the same dialer with the
+// other one.
+func (cl *Client) handshakeWithObfuscationFallback(
+	t *Torrent,
+	addr PeerRemoteAddr,
+	dialPool *dialPool,
+	firstDialResult DialResult,
+	headerObfuscationPolicy HeaderObfuscationPolicy,
+	dialTimeout time.Duration,
+) (c *PeerConn, err error) {
+	obfuscatedHeaderFirst := headerObfuscationPolicy.Preferred
 	c, err = doProtocolHandshakeOnDialResult(
-		opts.t,
+		t,
 		obfuscatedHeaderFirst,
 		addr,
 		firstDialResult,
@@ -874,7 +914,7 @@ func (cl *Client) dialAndCompleteHandshake(opts outgoingConnOpts) (c *PeerConn, 
 		return
 	}
 	c, err = doProtocolHandshakeOnDialResult(
-		opts.t,
+		t,
 		!obfuscatedHeaderFirst,
 		addr,
 		secondDialResult,

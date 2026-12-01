@@ -141,3 +141,26 @@ func TestDialPoolHoldsNothingAfterAConnection(t *testing.T) {
 	qt.Check(t, qt.IsNil(p.getFirst().Conn))
 	qt.Check(t, qt.Equals(utp.dials.Load(), int32(0)))
 }
+
+func TestDialPoolReleasesSkippedHeldDialOnce(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	tcp := &fakeDialer{network: "tcp4"}
+	utp := &fakeDialer{network: "udp4"}
+	p := newTestDialPool()
+	p.add(ctx, tcp)
+	p.holdBack(ctx, utp, time.Hour)
+	res := p.getFirst()
+	qt.Assert(t, qt.IsNotNil(res.Conn))
+	qt.Check(t, qt.Equals(res.Dialer, Dialer(tcp)))
+	res.Conn.Close()
+	qt.Check(t, qt.Equals(utp.dials.Load(), int32(0)))
+	// The TCP connection failed its handshake: the dropped uTP dial gets its turn.
+	qt.Assert(t, qt.Equals(p.releaseSkipped(ctx), 1))
+	res = p.getFirst()
+	qt.Assert(t, qt.IsNotNil(res.Conn))
+	qt.Check(t, qt.Equals(res.Dialer, Dialer(utp)))
+	res.Conn.Close()
+	qt.Check(t, qt.Equals(p.releaseSkipped(ctx), 0))
+	p.startDrainer()
+}
